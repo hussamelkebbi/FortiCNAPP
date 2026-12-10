@@ -1,0 +1,144 @@
+# Official FortiCNAPP PR scanning/reporting integration, adapted for main.
+# Custom gate below: block Critical > 0 OR combined High > 2; require it in GitHub.
+name: FortiCNAPP Code Security PR
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  LW_ACCOUNT: ${{ secrets.LW_ACCOUNT }}
+  LW_SUBACCOUNT: ${{ secrets.LW_SUBACCOUNT }}
+  LW_API_KEY: ${{ secrets.LW_API_KEY }}
+  LW_API_SECRET: ${{ secrets.LW_API_SECRET }}
+
+jobs:
+  run-analysis:
+    name: Analyze ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [new, old]
+
+    steps:
+      - name: Checkout PR test merge
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select baseline for old analysis
+        if: ${{ matrix.target == 'old' }}
+        run: git checkout HEAD^1
+
+      - name: Analyze with FortiCNAPP
+        uses: lacework/code-security-action@v1
+        with:
+          target: ${{ matrix.target }}
+
+  display-results:
+    name: Display FortiCNAPP results
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: run-analysis
+
+    steps:
+      - name: Compare and report PR findings
+        uses: lacework/code-security-action@v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  policy-gate:
+    name: High-Critical policy gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: run-analysis
+    if: ${{ always() && !cancelled() }}
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Confirm scans completed
+        env:
+          ANALYSIS_RESULT: ${{ needs.run-analysis.result }}
+        run: |
+          if [ "$ANALYSIS_RESULT" != "success" ]; then
+            echo 'BLOCKED: scan jobs did not complete successfully.'
+            exit 1
+          fi
+
+      - name: Download full current results
+        uses: actions/download-artifact@v4
+        with:
+          name: results-new
+          path: reports
+
+      - name: Count findings across scanners
+        id: counts
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          root = Path(os.environ.get('REPORT_ROOT', 'reports')) / 'scan-results'
+          sca = json.loads((root / 'sca/sca-new.sarif').read_text())
+          iac = json.loads((root / 'iac/iac-new.json').read_text())
+
+          # Read severity labels from the full SCA/SAST/secrets report.
+          if sca['version'] != '2.1.0' or not sca['runs']:
+              raise ValueError('Invalid or empty scan report')
+          severities = []
+          for run in sca['runs']:
+              if not isinstance(run['results'], list):
+                  raise ValueError('Missing findings array')
+              for invocation in run.get('invocations', []):
+                  if invocation.get('executionSuccessful') is False or any(n.get('level') == 'error' for n in invocation.get('toolExecutionNotifications', [])):
+                      raise ValueError('Scanner execution error')
+              severities += [finding['properties']['severity'].lower() for finding in run['results']]
+          if any(s not in {'critical','high','medium','low','info','informational','none'} for s in severities):
+              raise ValueError('Unknown finding severity')
+
+          # Read separate IaC counts. Conservatively stop on an unsuccessful assessment.
+          info = iac['metadata']['scanInfo']
+          if iac['metadata']['assessmentSucceeded'] is not True or info['failedScans'] != 0 or info['skippedScans'] != 0:
+              raise ValueError('IaC assessment incomplete or unsuccessful; review scanner logs')
+          if type(info['totalScans']) is not int or info['totalScans'] < 0 or len(info.get('scans') or []) != info['totalScans']:
+              raise ValueError('Incomplete IaC scan inventory')
+          iac_critical = iac['metrics']['findingsFailCritical']
+          iac_high = iac['metrics']['findingsFailHigh']
+          if any(type(n) is not int or n < 0 for n in (iac_critical, iac_high)):
+              raise ValueError('Invalid IaC counts')
+
+          critical = severities.count('critical') + iac_critical
+          high = severities.count('high') + iac_high
+          print(f'TOTAL: {critical} Critical, {high} High')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'critical={critical}\nhigh={high}\n')
+          PY
+
+      - name: Enforce policy
+        shell: bash
+        env:
+          CRITICAL_COUNT: ${{ steps.counts.outputs.critical }}
+          HIGH_COUNT: ${{ steps.counts.outputs.high }}
+        run: |
+          set -euo pipefail
+          # Missing/non-numeric counts must never become a clean pass.
+          [[ "$CRITICAL_COUNT" =~ ^[0-9]+$ && "$HIGH_COUNT" =~ ^[0-9]+$ ]] || exit 1
+          critical_count=$((10#$CRITICAL_COUNT))
+          high_count=$((10#$HIGH_COUNT))
+
+          if (( critical_count > 0 || high_count > 2 )); then
+            echo "BLOCKED: $critical_count Critical, $high_count High"
+            exit 1
+          else
+            echo "PASSED: $critical_count Critical, $high_count High"
+          fi
